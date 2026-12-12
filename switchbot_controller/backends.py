@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import threading
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -93,12 +95,26 @@ class BleBackend:
             ) from e
         self._names = {k.upper(): v for k, v in (names or {}).items()}
         self._scan_timeout = scan_timeout
-        self._loop = asyncio.new_event_loop()
         self._curtains: dict[str, object] = {}  # address -> SwitchbotCurtain
         self._adv: dict[str, object] = {}       # address -> 最新の SwitchBotAdvertisement
 
-    def _run(self, coro):
-        return self._loop.run_until_complete(coro)
+        # Bluetooth の処理は専用スレッドのイベントループで動かす。
+        # Windows では マイク (PortAudio) などがメインスレッドの COM を STA で初期化
+        # してしまい、そのスレッドでは WinRT の Bluetooth 応答が届かず固まるため。
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, name="ble", daemon=True)
+        self._thread.start()
+
+    def _run(self, coro, timeout: float = 60.0):
+        """専用スレッドでコルーチンを実行し、結果を待つ（固まらないようタイムアウト付き）。"""
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        try:
+            return future.result(timeout)
+        except concurrent.futures.TimeoutError as e:
+            future.cancel()
+            raise SwitchBotError(
+                f"{timeout:.0f}秒待っても応答がありません / no response in {timeout:.0f}s"
+            ) from e
 
     async def _scan(self) -> dict[str, object]:
         from switchbot import GetSwitchbotDevices
@@ -112,19 +128,22 @@ class BleBackend:
     def _display_name(self, address: str) -> str:
         return self._names.get(address, f"Curtain-{address.replace(':', '')[-4:]}")
 
-    def list_curtains(self) -> list[Device]:
+    async def _scan_and_build(self) -> None:
         from switchbot import SwitchbotCurtain
 
+        self._adv = await self._scan()
+        # PySwitchbot のオブジェクトもイベントループのスレッド内で作る
+        self._curtains = {}
+        for addr, adv in self._adv.items():
+            curtain = SwitchbotCurtain(device=adv.device, reverse_mode=True)  # 100=全開
+            curtain.update_from_advertisement(adv)
+            self._curtains[addr] = curtain
+
+    def list_curtains(self) -> list[Device]:
         try:
-            self._adv = self._run(self._scan())
+            self._run(self._scan_and_build())
         except Exception as e:  # bleak は OS ごとに色々な例外を投げる
             raise SwitchBotError(f"Bluetooth スキャンに失敗しました: {e}") from e
-        self._curtains = {
-            addr: SwitchbotCurtain(device=adv.device, reverse_mode=True)  # 100=全開
-            for addr, adv in self._adv.items()
-        }
-        for addr, adv in self._adv.items():
-            self._curtains[addr].update_from_advertisement(adv)
         return [
             Device(device_id=addr, name=self._display_name(addr),
                    device_type=str(adv.data.get("modelName")))
@@ -142,12 +161,18 @@ class BleBackend:
 
         return list(await asyncio.gather(*(one(d) for d in devices)))
 
+    def _command(self, devices: list[Device], make_coro) -> Result:
+        try:
+            return self._run(self._gather(devices, make_coro))
+        except SwitchBotError as e:
+            return [(d, str(e)) for d in devices]
+
     def set_open_percent(self, devices: list[Device], open_percent: int) -> Result:
         p = max(0, min(100, open_percent))
-        return self._run(self._gather(devices, lambda c: c.set_position(p)))
+        return self._command(devices, lambda c: c.set_position(p))
 
     def pause(self, devices: list[Device]) -> Result:
-        return self._run(self._gather(devices, lambda c: c.stop()))
+        return self._command(devices, lambda c: c.stop())
 
     def status(self, devices: list[Device]):
         # 接続せず、アドバタイズ（周囲に流れている状態情報）を取り直して読む
