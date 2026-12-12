@@ -1,0 +1,6 @@
+# Bluetooth で直接操作 / direct Bluetooth control
+PySwitchbot>=0.70
+# 音声操作 / voice control
+faster-whisper>=1.0
+sounddevice>=0.4
+numpy>=1.24
